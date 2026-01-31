@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>CSV Diff & Evenize Tool</title>
+
+<!-- Tailwind CSS（CDN 版）-->
+<script src="https://cdn.tailwindcss.com"></script>
+<!-- PapaParse（CSV 解析用）-->
+<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+<style>
+/* Chrome, Safari, Edge用 */
+input[type=number]::-webkit-inner-spin-button,
+input[type=number]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+/* Firefox用 */
+input[type=number] {
+  -moz-appearance: textfield;
+}
+</style>
+</head>
+<body class="min-h-screen bg-gray-100 p-2 sm:p-4 leading-tight">
+
+<h1 class="text-lg sm:text-xl font-semibold mb-4">CSV 差異計算＋偶数化ツール</h1>
+
+<div class="space-y-4 max-w-full">
+  <!-- nameチェックボックス -->
+  <div id="nameRadios" class="mb-2 flex flex-wrap gap-2 sm:gap-4"></div>
+  <!-- ① ファイル入力 -->
+  <label class="block w-full max-w-md">
+    <span class="font-medium">CSVファイルを選択</span>
+    <input id="csvFile" type="file" accept=".csv" class="mt-1 block w-full file:mr-4 file:px-2 file:py-1
+      file:border-0 file:rounded file:text-sm file:bg-blue-50 file:text-blue-700"/>
+  </label>
+
+  <!-- ② 名前プルダウン -->
+  <label class="block w-full max-w-xs">
+    <span class="font-medium">name 列で人物を選択</span>
+    <select id="nameSelect" class="mt-1 block w-full border rounded px-2 py-1 text-base">
+      <option value="">-- 全員 (差異計算なし) --</option>
+    </select>
+  </label>
+
+  <!-- ③ ダウンロードボタン -->
+  <button id="downloadBtn" class="bg-blue-500 text-white px-4 py-2 rounded disabled:opacity-50 w-full sm:w-auto"
+          disabled>差異CSVをダウンロード</button>
+
+  <!-- 計算ボタン -->
+  <button id="calcBtn" class="bg-green-500 text-white px-4 py-2 rounded w-full sm:w-auto">計算</button>
+
+  <!-- スコア合計表示エリア -->
+  <div id="scoreSummary" class="mt-2 text-base font-semibold text-green-700"></div>
+</div>
+
+<!-- ④ 結果テーブル -->
+<div id="tableContainer" class="mt-6 overflow-x-auto bg-white shadow rounded">
+  <!-- テーブルはJSで描画 -->
+</div>
+
+<!-- =========================== JavaScript =========================== -->
+<script>
+/* ---------- DOM 取得 ---------- */
+const csvInput   = document.getElementById('csvFile');
+const nameSelect = document.getElementById('nameSelect');
+const tableDiv   = document.getElementById('tableContainer');
+const dlBtn      = document.getElementById('downloadBtn');
+const calcBtn = document.getElementById('calcBtn');
+const scoreSummary = document.getElementById('scoreSummary');
+const nameRadios = document.getElementById('nameRadios');
+
+/* ---------- 状態保持 ---------- */
+let rawData   = [];   // 読み込んだオリジナル行配列
+let allHeads  = [];   // ヘッダー配列（順序維持）
+let inValues = {};   // IN入力値保持用
+let outValues = {};  // OUT入力値保持用
+let selectedNames = [];
+let manualDiffEven = {}; // diff_even手動編集値保持（key: selName|rowName）
+
+/* ---------- CSV 読込 ---------- */
+csvInput.addEventListener('change', e => {
+  const file = e.target.files[0];
+  if (!file) return;
+
+  Papa.parse(file, {
+    header: true,
+    skipEmptyLines: true,
+    complete: res => {
+      rawData  = res.data;
+      allHeads = res.meta.fields;
+      selectedNames = [];
+      renderNameRadios();
+      populateNameOptions();
+      render();           // 初期表示
+    }
+  });
+});
+
+/* ---------- name プルダウン生成 ---------- */
+function populateNameOptions () {
+  nameSelect.innerHTML = '<option value="">-- 全員 (差異計算なし) --</option>';
+  selectedNames.forEach(n => {
+    const opt = document.createElement('option');
+    opt.value = opt.textContent = n;
+    nameSelect.appendChild(opt);
+  });
+}
+
+function renderNameRadios() {
+  // name一覧を取得
+  const names = [...new Set(rawData.map(r => r.name).filter(Boolean))];
+  nameRadios.innerHTML = names.map(n =>
+    `<label class="inline-flex items-center mb-2"><input type="checkbox" name="nameCheck" value="${n}" ${selectedNames.includes(n) ? 'checked' : ''}> <span class="ml-1 text-base">${n}</span></label>`
+  ).join(' ');
+  // イベント
+  nameRadios.querySelectorAll('input[type="checkbox"]').forEach(checkbox => {
+    checkbox.addEventListener('change', e => {
+      const v = e.target.value;
+      if (e.target.checked) {
+        if (!selectedNames.includes(v)) selectedNames.push(v);
+      } else {
+        selectedNames = selectedNames.filter(n => n !== v);
+      }
+      populateNameOptions(); // プルダウンも更新
+      render(); // テーブルも更新
+    });
+  });
+}
+
+/* ---------- 偶数化ユーティリティ ---------- */
+function evenize (v) {
+  if (v === '' || isNaN(v)) return '';
+  const n = Number(v);
+  if (n % 2 === 0) return n;        // 既に偶数
+  return n < 0 ? n + 1 : n - 1;     // 奇数 → ±1
+}
+
+/* ---------- メイン処理 ---------- */
+function render () {
+  if (!rawData.length) {
+    tableDiv.innerHTML = '';
+    dlBtn.disabled = true;
+    return;
+  }
+  renderNameRadios();
+  const numHeads = allHeads.filter(h => h !== 'name' && /^[0-9]+$/.test(h));
+  const selName  = nameSelect.value;
+  // チェックしたnameのみ表示
+  let filteredData = rawData;
+  if (selectedNames.length > 0) {
+    filteredData = rawData.filter(r => selectedNames.includes(r.name));
+  }
+  const shown    = processData(filteredData, numHeads, selName);
+
+  buildTable(shown);
+  prepareDownload(shown);
+}
+
+/* 差異＋偶数化列の生成 */
+function processData (data, numHeads, selName) {
+  if (!selName) {
+    // 全員表示時は手動diff_evenは使わず自動計算値のみ
+    return data.map(r => ({ ...r }));
+  }
+  const baseRow = data.find(r => r.name === selName);
+  if (!baseRow) {
+    return data.map(r => ({ ...r }));
+  }
+  const numSorted = [...numHeads].sort((a, b) => Number(b) - Number(a));
+  const out = data.map(row => ({ ...row }));
+  out.forEach((row, idx) => {
+    const rowName = row.name || idx;
+    const key = selName + '|' + rowName;
+    if (manualDiffEven[key] !== undefined && manualDiffEven[key] !== '') {
+      row['diff_even'] = manualDiffEven[key];
+      return;
+    }
+    let baseCol = '';
+    for (const h of numSorted) {
+      if (baseRow[h] !== '' && row[h] !== '') { baseCol = h; break; }
+    }
+    if (!baseCol) return;
+    const diffVal = Number(row[baseCol]) - Number(baseRow[baseCol]);
+    const evenVal = evenize(diffVal);
+    row['diff_even'] = evenVal;
+  });
+  if (!allHeads.includes('diff_even')) allHeads.push('diff_even');
+  return out;
+}
+
+/* テーブル描画 */
+function buildTable (rows) {
+  if (!rows.length) { tableDiv.innerHTML = ''; return; }
+
+  // IN, OUT, 判定列をallHeadsの後ろに追加（重複しないように）
+  const displayHeads = [...allHeads];
+  if (!displayHeads.includes('IN')) displayHeads.push('IN');
+  if (!displayHeads.includes('OUT')) displayHeads.push('OUT');
+  if (!displayHeads.includes('IN判定')) displayHeads.push('IN判定');
+  if (!displayHeads.includes('OUT判定')) displayHeads.push('OUT判定');
+  if (!displayHeads.includes('合計判定')) displayHeads.push('合計判定');
+  if (!displayHeads.includes('スコア')) displayHeads.push('スコア');
+
+  // 選択中nameの計算後の値を取得
+  let selInResult = null, selOutResult = null, selSumResult = null;
+  const selName = nameSelect.value;
+  if (selName) {
+    const selRowIdx = rows.findIndex(r => r.name === selName);
+    if (selRowIdx !== -1) {
+      const r = rows[selRowIdx];
+      let half1 = '', half2 = '';
+      if (r.diff_even !== undefined && r.diff_even !== '' && !isNaN(r.diff_even)) {
+        const v = Number(r.diff_even);
+        if (v % 2 === 0) {
+          half1 = half2 = v / 2;
+        } else {
+          half1 = Math.floor(v / 2);
+          half2 = v - half1;
+        }
+      }
+      const key = r.name || selRowIdx;
+      const inVal = inValues[key] !== undefined && inValues[key] !== '' ? Number(inValues[key]) : null;
+      const outVal = outValues[key] !== undefined && outValues[key] !== '' ? Number(outValues[key]) : null;
+      selInResult = (inVal !== null && half1 !== '') ? inVal - half1 : null;
+      selOutResult = (outVal !== null && half2 !== '') ? outVal - half2 : null;
+      if (selInResult !== null && selOutResult !== null) {
+        selSumResult = selInResult + selOutResult;
+      }
+    }
+  }
+
+  const headsHtml = displayHeads.map(h =>
+    `<th class="border px-2 py-1 bg-gray-50 text-xs sm:text-sm">${h}</th>`).join('');
+
+  const bodyHtml = rows.map((r, idx) => {
+    // diff_evenを2等分
+    let half1 = '', half2 = '';
+    if (r.diff_even !== undefined && r.diff_even !== '' && !isNaN(r.diff_even)) {
+      const v = Number(r.diff_even);
+      if (v % 2 === 0) {
+        half1 = half2 = v / 2;
+      } else {
+        half1 = Math.floor(v / 2);
+        half2 = v - half1;
+      }
+    }
+    // 入力値取得
+    const key = r.name || idx;
+    const inVal = inValues[key] !== undefined && inValues[key] !== '' ? Number(inValues[key]) : null;
+    const outVal = outValues[key] !== undefined && outValues[key] !== '' ? Number(outValues[key]) : null;
+    // IN/OUTから減算
+    const inResult = (inVal !== null && half1 !== '') ? inVal - half1 : null;
+    const outResult = (outVal !== null && half2 !== '') ? outVal - half2 : null;
+    // 判定
+    let inJudge = '';
+    let outJudge = '';
+    if (selInResult !== null && inResult !== null) {
+      if (inResult > selInResult) inJudge = '◯';
+      else if (inResult < selInResult) inJudge = '✕';
+      else inJudge = '-';
+    }
+    if (selOutResult !== null && outResult !== null) {
+      if (outResult > selOutResult) outJudge = '◯';
+      else if (outResult < selOutResult) outJudge = '✕';
+      else outJudge = '-';
+    }
+    // 合計判定
+    let sumResult = null;
+    if (inResult !== null && outResult !== null) {
+      sumResult = inResult + outResult;
+    }
+    let sumJudge = '';
+    if (selSumResult !== null && sumResult !== null) {
+      if (sumResult > selSumResult) sumJudge = '◯';
+      else if (sumResult < selSumResult) sumJudge = '✕';
+      else sumJudge = '-';
+    }
+    // スコア計算
+    function judgeToScore(j) {
+      if (j === '◯') return 1000;
+      if (j === '✕') return -1000;
+      return 0;
+    }
+    const score = judgeToScore(inJudge) + judgeToScore(outJudge) + judgeToScore(sumJudge);
+    // プルダウンで選択したnameの行をハイライト
+    const highlight = (selName && r.name === selName) ? 'bg-blue-100' : '';
+    return `<tr class="${highlight}">` + displayHeads.map(h => {
+      if (h === 'IN') {
+        return `<td class=\"border px-2 py-1 text-right\"><input type=\"number\" class=\"w-full sm:w-16 border rounded px-1 py-0.5 text-right text-base\" value=\"${inVal !== null ? inVal : ''}\" data-idx=\"${idx}\" data-col=\"IN\" min=\"-999\" max=\"999\" /></td>`;
+      } else if (h === 'OUT') {
+        return `<td class=\"border px-2 py-1 text-right\"><input type=\"number\" class=\"w-full sm:w-16 border rounded px-1 py-0.5 text-right text-base\" value=\"${outVal !== null ? outVal : ''}\" data-idx=\"${idx}\" data-col=\"OUT\" min=\"-999\" max=\"999\" /></td>`;
+      } else if (h === 'diff_even') {
+        // diff_evenは選択中nameとこの行のnameのペアで手動値を保持
+        const rowName = r.name || idx;
+        const diffKey = selName + '|' + rowName;
+        const manualVal = manualDiffEven[diffKey];
+        return `<td class=\"border px-2 py-1 text-right\"><input type=\"number\" class=\"w-full sm:w-16 border rounded px-1 py-0.5 text-right text-base bg-yellow-50\" value=\"${manualVal !== undefined && manualVal !== '' ? manualVal : (r[h] !== undefined && r[h] !== '' ? r[h] : '')}\" data-idx=\"${idx}\" data-col=\"diff_even\" /></td>`;
+      } else if (h === 'IN判定' || h === 'OUT判定' || h === '合計判定' || h === 'スコア') {
+        return `<td class=\"border px-2 py-1 text-center text-xs sm:text-base\">${h === 'IN判定' ? inJudge : h === 'OUT判定' ? outJudge : h === '合計判定' ? sumJudge : score}</td>`;
+      } else {
+        return `<td class=\"border px-2 py-1 text-right text-xs sm:text-sm\">${r[h] ?? ''}</td>`;
+      }
+    }).join('') + '</tr>';
+  }).join('');
+
+  tableDiv.innerHTML =
+    `<table class="min-w-max text-xs sm:text-sm whitespace-nowrap">
+       <thead><tr>${headsHtml}</tr></thead>
+       <tbody>${bodyHtml}</tbody>
+     </table>`;
+
+  // inputイベントを追加
+  tableDiv.querySelectorAll('input[type="number"]').forEach(input => {
+    input.addEventListener('change', e => {
+      const idx = e.target.getAttribute('data-idx');
+      const col = e.target.getAttribute('data-col');
+      const key = rows[idx].name || idx;
+      if (col === 'IN') inValues[key] = e.target.value;
+      if (col === 'OUT') outValues[key] = e.target.value;
+      if (col === 'diff_even') {
+        // 選択中nameとこの行のnameのペアで手動値を保持
+        const rowName = rows[idx].name || idx;
+        const diffKey = nameSelect.value + '|' + rowName;
+        manualDiffEven[diffKey] = e.target.value;
+      }
+      render(); // 入力確定時に再描画
+    });
+  });
+}
+
+/* CSV ダウンロード準備 */
+function prepareDownload (rows) {
+  dlBtn.disabled = false;
+  dlBtn.onclick = () => {
+    const csv = Papa.unparse(rows);
+    const blob = new Blob([csv], { type: 'text/csv' });
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement('a');
+    a.href = url;  a.download = 'diff_data.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+}
+
+/* プルダウン変更で再描画 */
+nameSelect.addEventListener('change', render);
+
+calcBtn.addEventListener('click', () => {
+  const numHeads = allHeads.filter(h => h !== 'name' && /^[0-9]+$/.test(h));
+  let filteredData = rawData;
+  if (selectedNames.length > 0) {
+    filteredData = rawData.filter(r => selectedNames.includes(r.name));
+  }
+  // チェックされている各nameについて「そのnameをプルダウンで選択した場合のスコア列の合計」を計算
+  const nameScores = {};
+  selectedNames.forEach(selName => {
+    const shown = processData(filteredData, numHeads, selName);
+    let totalScore = 0;
+    shown.forEach((r, idx) => {
+      // diff_evenを2等分
+      let half1 = '', half2 = '';
+      if (r.diff_even !== undefined && r.diff_even !== '' && !isNaN(r.diff_even)) {
+        const v = Number(r.diff_even);
+        if (v % 2 === 0) {
+          half1 = half2 = v / 2;
+        } else {
+          half1 = Math.floor(v / 2);
+          half2 = v - half1;
+        }
+      }
+      const key = r.name || idx;
+      const inVal = inValues[key] !== undefined && inValues[key] !== '' ? Number(inValues[key]) : null;
+      const outVal = outValues[key] !== undefined && outValues[key] !== '' ? Number(outValues[key]) : null;
+      const inResult = (inVal !== null && half1 !== '') ? inVal - half1 : null;
+      const outResult = (outVal !== null && half2 !== '') ? outVal - half2 : null;
+      // 判定
+      let inJudge = '';
+      let outJudge = '';
+      let sumJudge = '';
+      // 選択中nameの計算後の値を取得
+      let selInResult = null, selOutResult = null, selSumResult = null;
+      if (selName) {
+        const selRowIdx = shown.findIndex(rr => rr.name === selName);
+        if (selRowIdx !== -1) {
+          const rr = shown[selRowIdx];
+          let h1 = '', h2 = '';
+          if (rr.diff_even !== undefined && rr.diff_even !== '' && !isNaN(rr.diff_even)) {
+            const v2 = Number(rr.diff_even);
+            if (v2 % 2 === 0) { h1 = h2 = v2 / 2; } else { h1 = Math.floor(v2 / 2); h2 = v2 - h1; }
+          }
+          const k2 = rr.name || selRowIdx;
+          const inV2 = inValues[k2] !== undefined && inValues[k2] !== '' ? Number(inValues[k2]) : null;
+          const outV2 = outValues[k2] !== undefined && outValues[k2] !== '' ? Number(outValues[k2]) : null;
+          selInResult = (inV2 !== null && h1 !== '') ? inV2 - h1 : null;
+          selOutResult = (outV2 !== null && h2 !== '') ? outV2 - h2 : null;
+          if (selInResult !== null && selOutResult !== null) selSumResult = selInResult + selOutResult;
+        }
+      }
+      if (selInResult !== null && inResult !== null) {
+        if (inResult > selInResult) inJudge = '◯';
+        else if (inResult < selInResult) inJudge = '✕';
+        else inJudge = '-';
+      }
+      if (selOutResult !== null && outResult !== null) {
+        if (outResult > selOutResult) outJudge = '◯';
+        else if (outResult < selOutResult) outJudge = '✕';
+        else outJudge = '-';
+      }
+      let sumResult = null;
+      if (inResult !== null && outResult !== null) sumResult = inResult + outResult;
+      if (selSumResult !== null && sumResult !== null) {
+        if (sumResult > selSumResult) sumJudge = '◯';
+        else if (sumResult < selSumResult) sumJudge = '✕';
+        else sumJudge = '-';
+      }
+      function judgeToScore(j) {
+        if (j === '◯') return 1000;
+        if (j === '✕') return -1000;
+        return 0;
+      }
+      const score = judgeToScore(inJudge) + judgeToScore(outJudge) + judgeToScore(sumJudge);
+      totalScore += score;
+    });
+    nameScores[selName] = totalScore;
+  });
+  // 合計値
+  const totalScore = Object.values(nameScores).reduce((a, b) => a + b, 0);
+  // 表示
+  let html = '<div>【選択したnameごとのスコア合計】<ul class="list-disc ml-6">';
+  Object.entries(nameScores).forEach(([n, s]) => {
+    html += `<li>${n}: <span class="font-bold">${s}</span></li>`;
+  });
+  html += `</ul><div>全体合計: <span class="font-bold">${totalScore}</span></div></div>`;
+  scoreSummary.innerHTML = html;
+});
+</script>
+</body>
+</html>
